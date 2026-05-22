@@ -1,0 +1,280 @@
+// ======================================================
+// ARDUINO NANO SCR / TRIAC PHASE CONTROLLER
+// CLEAN SINGLE-PULSE VERSION
+//
+// D2  = ZERO CROSS INPUT
+// D3  = MOC3023 / SCR OUTPUT
+// A0  = POT INPUT
+//
+// OLED:
+// SDA = A4
+// SCL = A5
+//
+// ======================================================
+
+#include <Wire.h>
+#include <Adafruit_SSD1306.h>
+
+#define SCREEN_WIDTH 128
+#define SCREEN_HEIGHT 64
+
+Adafruit_SSD1306 display(
+  SCREEN_WIDTH,
+  SCREEN_HEIGHT,
+  &Wire,
+  -1
+);
+
+// ================= PINS =================
+
+#define ZERO_CROSS_PIN 2
+#define TRIAC_PIN      3
+#define POT_PIN        A0
+
+// ================= TIMING =================
+
+// 50Hz mains
+// Half cycle = 10000us
+
+#define MAX_DELAY_US 8500
+#define MIN_DELAY_US 150
+
+// SINGLE GATE PULSE
+
+#define GATE_PULSE_US 600
+
+// Timer1 prescaler 8
+// 1 tick = 0.5us
+
+#define US_TO_TICKS(x) ((x) * 2)
+
+// ================= VARIABLES =================
+
+volatile int firingDelayUs = -1;
+volatile bool firingEnabled = false;
+
+int powerPercent = 0;
+
+// ======================================================
+// FAST D3 CONTROL
+// ======================================================
+
+void gateOn() {
+
+  PORTD |= bit(3);
+}
+
+void gateOff() {
+
+  PORTD &= ~bit(3);
+}
+
+// ======================================================
+// ZERO CROSS INTERRUPT
+// ======================================================
+
+void zeroCrossISR() {
+
+  gateOff();
+
+  TCNT1 = 0;
+
+  if (firingEnabled && firingDelayUs >= 0) {
+
+    OCR1A = US_TO_TICKS(firingDelayUs);
+
+    TIFR1 |= bit(OCF1A);
+
+    TIMSK1 |= bit(OCIE1A);
+  }
+  else {
+
+    TIMSK1 &= ~bit(OCIE1A);
+  }
+}
+
+// ======================================================
+// TIMER1 INTERRUPT
+// ======================================================
+
+ISR(TIMER1_COMPA_vect) {
+
+  // ======================================================
+  // SINGLE CLEAN GATE PULSE
+  // ======================================================
+
+  gateOn();
+
+  delayMicroseconds(GATE_PULSE_US);
+
+  gateOff();
+
+  TIMSK1 &= ~bit(OCIE1A);
+}
+
+// ======================================================
+// SETUP
+// ======================================================
+
+void setup() {
+
+  pinMode(TRIAC_PIN, OUTPUT);
+
+  gateOff();
+
+  pinMode(ZERO_CROSS_PIN, INPUT_PULLUP);
+
+  // ================= TIMER1 =================
+
+  noInterrupts();
+
+  TCCR1A = 0;
+  TCCR1B = 0;
+
+  TCNT1 = 0;
+
+  // PRESCALER 8
+
+  TCCR1B |= bit(CS11);
+
+  TIMSK1 &= ~bit(OCIE1A);
+
+  interrupts();
+
+  // ================= ZERO CROSS =================
+
+  attachInterrupt(
+    digitalPinToInterrupt(ZERO_CROSS_PIN),
+    zeroCrossISR,
+    FALLING
+  );
+
+  // ================= OLED =================
+
+  Wire.begin();
+
+  display.begin(
+    SSD1306_SWITCHCAPVCC,
+    0x3C
+  );
+
+  display.clearDisplay();
+
+  display.setTextColor(
+    SSD1306_WHITE
+  );
+
+  display.setTextSize(2);
+
+  display.setCursor(0, 0);
+
+  display.println("SCR CTRL");
+
+  display.display();
+
+  delay(1000);
+}
+
+// ======================================================
+// LOOP
+// ======================================================
+
+void loop() {
+
+  // ======================================================
+  // READ POT
+  // ======================================================
+
+  static unsigned long lastPotRead = 0;
+
+  if (millis() - lastPotRead > 100) {
+
+    lastPotRead = millis();
+
+    int potValue = analogRead(POT_PIN);
+
+    powerPercent = map(
+      potValue,
+      0,
+      1023,
+      0,
+      100
+    );
+
+    powerPercent = constrain(
+      powerPercent,
+      0,
+      100
+    );
+
+    // ======================================================
+    // TRUE OFF BELOW 5%
+    // ======================================================
+
+    if (powerPercent < 5) {
+
+      noInterrupts();
+
+      firingEnabled = false;
+
+      firingDelayUs = -1;
+
+      TIMSK1 &= ~bit(OCIE1A);
+
+      gateOff();
+
+      interrupts();
+    }
+    else {
+
+      // ======================================================
+      // LINEAR TIMING
+      // ======================================================
+
+      int newDelay = map(
+        powerPercent,
+        5,
+        100,
+        MAX_DELAY_US,
+        MIN_DELAY_US
+      );
+
+      noInterrupts();
+
+      firingDelayUs = newDelay;
+
+      firingEnabled = true;
+
+      interrupts();
+    }
+  }
+
+  // ======================================================
+  // OLED UPDATE
+  // ======================================================
+
+  static unsigned long lastDisplay = 0;
+
+  if (millis() - lastDisplay > 1000) {
+
+    lastDisplay = millis();
+
+    display.clearDisplay();
+
+    display.setTextSize(2);
+
+    display.setCursor(0, 0);
+
+    display.println("POWER");
+
+    display.setTextSize(4);
+
+    display.setCursor(0, 24);
+
+    display.print(powerPercent);
+
+    display.print("%");
+
+    display.display();
+  }
+}
